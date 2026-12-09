@@ -2,7 +2,8 @@
 // REST adapter against a fake fetch. Plain asserts, no framework: runs under
 // `node test/gmail-drafts.test.mjs` and `bun test/gmail-drafts.test.mjs`.
 import assert from "node:assert";
-import { createDraftOps, gmailRestApi, gmailRawMime, mailBodyText, quotedPrintable, htmlOfText, flowedText, mailAttachments, mailInlineCount, mimeHeaderEncode, mimeHeaderDecode, mimeAddressEncode, mimeAddressDecode } from "../gmail-drafts.js";
+import { createDraftOps, gmailRestApi, gmailRawMime, mailBodyText, quotedPrintable, htmlOfText, flowedText, mailAttachments, mailInlineCount, mimeHeaderEncode, mimeHeaderDecode, mimeAddressEncode, mimeAddressDecode,
+  cleanQuotedHtml, gmailQuoteHtml, htmlQuoteBlock, textQuoteTail, keepDraftQuote, QUOTE_HTML_MAX } from "../gmail-drafts.js";
 
 const b64url = (s) => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
 const b64u = (s) => Buffer.from(s).toString("base64url");
@@ -15,6 +16,14 @@ const partsOf = (mime) => {
   return { text: qpDecode(chunks[0]), html: qpDecode(chunks[1]) };
 };
 
+const M2_HTML = '<html><head><title>t</title><style>p{color:red}</style></head><body bgcolor="#fff"><div dir="ltr">My <b>own</b> last message<br>'
+  + '<a href="https://x.de/p?a=1&amp;b=2" onclick="steal()" target="_blank">second</a> line <img src="cid:ii_logo" alt="logo" width="20">'
+  + '<script>alert(1)</script><a href="javascript:alert(2)">bad</a></div></body></html>';
+const M2_CLEAN = '<div dir="ltr">My <b>own</b> last message<br><a href="https://x.de/p?a=1&amp;b=2" target="_blank">second</a> line <img src="cid:ii_logo" alt="logo" width="20"><a>bad</a></div>';
+const QUOTE_OPEN = '<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">';
+const QUOTE_BQ = '<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">';
+const QUOTE_END = "</blockquote></div>";
+
 const calls = [];
 const api = async (path, opts = {}) => {
   const method = opts.method || "GET";
@@ -23,12 +32,24 @@ const api = async (path, opts = {}) => {
   if (path.startsWith("threads/th3")) {
     return { messages: [
       { id: "m1", labelIds: ["INBOX"], payload: { headers: hdrs({ From: "Counter Party <cp@x.de>", Subject: "Hello", "Message-ID": "<mid1@x>", Date: "Mon, 2 Nov 2026 10:00:00 +0100" }) } },
-      { id: "m2", labelIds: ["SENT"], payload: { headers: hdrs({ From: "Scott Greenwald <scottgwald@gmail.com>", Subject: "Re: Hello", "Message-ID": "<mid9@x>" }) } },
+      { id: "m2", labelIds: ["SENT"], payload: { headers: hdrs({ From: "Scott Greenwald <scottgwald@gmail.com>", To: "Counter Party <cp@x.de>", Subject: "Re: Hello", "Message-ID": "<mid9@x>",
+        References: "<mid0@x> <mid1@x>", Date: "Tue, 3 Nov 2026 08:30:00 +0100" }) } },
     ] };
   }
   if (path === "messages/m1?format=full") {
     return { id: "m1", payload: { mimeType: "text/plain", body: { data: b64u("Original line one\nline two") },
       headers: hdrs({ From: "Counter Party <cp@x.de>", Date: "Mon, 2 Nov 2026 10:00:00 +0100" }) } };
+  }
+  // swg-tasks rev10 B3: the thread's last message, as Gmail hands it over in
+  // full — an alternative of text and html (formatting, a link, an inline
+  // picture, and things that must not survive the quote)
+  if (path === "messages/m2?format=full") {
+    return { id: "m2", payload: { mimeType: "multipart/alternative",
+      headers: hdrs({ From: "Scott Greenwald <scottgwald@gmail.com>", Date: "Tue, 3 Nov 2026 08:30:00 +0100" }),
+      parts: [
+        { mimeType: "text/plain", body: { data: b64u("My own last message\nsecond line\n") } },
+        { mimeType: "text/html", body: { data: b64u(M2_HTML) } },
+      ] } };
   }
   if (path === "drafts" && method === "POST") return { id: "drX", message: { id: "mX", threadId: body.message.threadId || "tNew" } };
   if (path === "drafts?maxResults=15") return { drafts: [{ id: "drX" }, { id: "drBroken" }] };
@@ -53,7 +74,10 @@ const api = async (path, opts = {}) => {
 
 const ops = createDraftOps(api);
 
-// reply: counterparty + alias + threading; the answered message quoted (D4 b)
+// reply: counterparty + alias + threading; the thread's LAST message quoted
+// in Gmail's format (D4 b; swg-tasks rev10 B3) — here Scott's own, since he
+// wrote last: "> " lines in the text, Gmail's wrapper around the message's
+// own html (cleaned) in the html
 {
   const r = await ops.reply("th3", "hello again");
   assert.equal(r.draftId, "drX");
@@ -61,17 +85,130 @@ const ops = createDraftOps(api);
   assert(r.from && r.from.includes("scottgwald@gmail.com"), "adopts the thread's send-as alias");
   assert.equal(r.subject, "Re: Hello");
   assert.equal(r.quoted, true);
+  assert(/metadataHeaders=References/.test(calls.find((c) => c.path.startsWith("threads/th3")).path), "the thread read asks for References");
+  assert(calls.some((c) => c.path === "messages/m2?format=full") && !calls.some((c) => c.path === "messages/m1?format=full"), "the last message is fetched in full, not the counterparty's");
   const post = calls.filter((c) => c.path === "drafts" && c.method === "POST").pop();
   assert.equal(post.body.message.threadId, "th3", "threadId sent with the draft");
   const mime = b64url(post.body.message.raw);
   assert(mime.includes("From: Scott Greenwald <scottgwald@gmail.com>\r\n"), "From header in MIME");
   assert(mime.includes("To: Counter Party <cp@x.de>\r\n"));
   assert(!/^(Cc|Bcc):/m.test(mime), "no Cc / Bcc when none given");
-  assert(mime.includes("In-Reply-To: <mid9@x>\r\n") && mime.includes("References: <mid9@x>\r\n"), "threads to the newest message");
+  assert(mime.includes("In-Reply-To: <mid9@x>\r\n") && mime.includes("References: <mid0@x> <mid1@x> <mid9@x>\r\n"), "threads to the newest message; References = its own chain, then its id: " + mime.slice(0, 400));
   const parts = partsOf(mime);
-  assert.equal(parts.text, "hello again\n\nOn Mon, 2 Nov 2026 10:00:00 +0100, Counter Party <cp@x.de> wrote:\n> Original line one\n> line two", "the body, then the quote: " + JSON.stringify(parts.text));
-  assert(parts.html.includes("<p>hello again</p>") && parts.html.includes("<blockquote>Original line one<br>line two</blockquote>"), "the quote is a blockquote: " + parts.html);
+  assert.equal(parts.text, "hello again\n\nOn Tue, 3 Nov 2026 08:30:00 +0100, Scott Greenwald <scottgwald@gmail.com> wrote:\n> My own last message\n> second line", "the body, then the quote: " + JSON.stringify(parts.text));
+  assert.equal(parts.html, "<p>hello again</p>\n" + QUOTE_OPEN + "On Tue, 3 Nov 2026 08:30:00 +0100, Scott Greenwald &lt;scottgwald@gmail.com&gt; wrote:" + QUOTE_BQ + M2_CLEAN + QUOTE_END,
+    "the new text, then Gmail's wrapper around the message's own html: " + parts.html);
+  assert(!/<script|onclick|javascript:|<style|<title/i.test(parts.html), "nothing active in the quote");
+  assert.equal(htmlQuoteBlock(parts.html), parts.html.slice("<p>hello again</p>\n".length), "the block a later update keeps");
   console.log("reply: pass");
+}
+
+// the quote's fallbacks (swg-tasks rev10 B3): a message with no html part is
+// wrapped as the html of its text; one with html only gives the "> " lines
+// from that html; a message with no body is not quoted; a draft sitting on
+// the thread is neither answered nor quoted, and nobody is addressed from it
+{
+  const mk = (last, full, extra = []) => {
+    const seen = [];
+    const fake = async (path, opts = {}) => {
+      seen.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+      if (path.startsWith("threads/")) return { messages: [...last, ...extra] };
+      if (path.startsWith("messages/")) { const f = full[path.slice(9).split("?")[0]]; if (!f) throw new Error("gmail 404"); return f; }
+      return { id: "dQ", message: { threadId: "tQ" } };
+    };
+    return { ops: createDraftOps(fake), seen, raw: () => b64url(seen.filter((c) => c.path === "drafts").pop().body.message.raw) };
+  };
+  const inc = (id, mid, more = {}) => ({ id, labelIds: ["INBOX"], payload: { headers: hdrs({ From: "=?UTF-8?B?" + Buffer.from("Müller, Zoë").toString("base64") + "?= <z@x.de>", Subject: "S", "Message-ID": mid, Date: "Wed, 4 Nov 2026 09:00:00 +0100", ...more }) } });
+  // text only: the wrapper holds the html of the text; the attribution names the sender decoded
+  let t = mk([inc("p1", "<p1@x>")], { p1: { id: "p1", payload: { mimeType: "text/plain", body: { data: b64u("a <b> line\n\nsecond para") }, headers: hdrs({}) } } });
+  let r = await t.ops.reply("tQ", "ok");
+  let parts = partsOf(t.raw());
+  assert.equal(r.quoted, true);
+  assert.equal(parts.text, 'ok\n\nOn Wed, 4 Nov 2026 09:00:00 +0100, "Müller, Zoë" <z@x.de> wrote:\n> a <b> line\n> \n> second para'.replace("> \n", ">\n"), JSON.stringify(parts.text));
+  assert.equal(parts.html, "<p>ok</p>\n" + QUOTE_OPEN + "On Wed, 4 Nov 2026 09:00:00 +0100, &quot;Müller, Zoë&quot; &lt;z@x.de&gt; wrote:" + QUOTE_BQ + "<p>a &lt;b&gt; line</p>\n<p>second para</p>" + QUOTE_END, parts.html);
+  assert(t.raw().includes("In-Reply-To: <p1@x>\r\nReferences: <p1@x>\r\n"), "no chain of its own: References is its id");
+  // html only: the text quote comes from the html, the html quote is the html, cleaned
+  t = mk([inc("p2", "<p2@x>")], { p2: { id: "p2", payload: { mimeType: "text/html", body: { data: b64u("<div>Hello <i>there</i></div><div>second</div>") }, headers: hdrs({}) } } });
+  r = await t.ops.reply("tQ", "ok");
+  parts = partsOf(t.raw());
+  assert.equal(parts.text, 'ok\n\nOn Wed, 4 Nov 2026 09:00:00 +0100, "Müller, Zoë" <z@x.de> wrote:\n> Hello there\n> second', JSON.stringify(parts.text));
+  assert(parts.html.endsWith(QUOTE_BQ + "<div>Hello <i>there</i></div><div>second</div>" + QUOTE_END), parts.html);
+  // no body at all, and a message that cannot be read: not quoted, the draft is the text alone
+  t = mk([inc("p3", "<p3@x>")], { p3: { id: "p3", payload: { mimeType: "multipart/mixed", parts: [], headers: hdrs({}) } } });
+  r = await t.ops.reply("tQ", "ok");
+  assert.deepEqual([r.quoted, partsOf(t.raw()).text, partsOf(t.raw()).html], [false, "ok", "<p>ok</p>"]);
+  t = mk([inc("p4", "<p4@x>")], {});
+  r = await t.ops.reply("tQ", "ok");
+  assert.deepEqual([r.quoted, partsOf(t.raw()).html], [false, "<p>ok</p>"]);
+  // a draft on the thread (an earlier reply, unsent): the message before it is the last one
+  const draft = { id: "d9", labelIds: ["DRAFT"], payload: { headers: hdrs({ From: "Scott <me@x.de>", To: "z@x.de", Subject: "Re: S", "Message-ID": "<d9@mail.gmail.com>" }) } };
+  t = mk([inc("p5", "<p5@x>", { References: "<p0@x>" })], { p5: { id: "p5", payload: { mimeType: "text/plain", body: { data: b64u("real last") }, headers: hdrs({}) } } }, [draft]);
+  r = await t.ops.reply("tQ", "ok");
+  assert.equal(r.to, "=?UTF-8?B?" + Buffer.from("Müller, Zoë").toString("base64") + "?= <z@x.de>", "addressed from the incoming message, not from the draft");
+  assert(t.raw().includes("In-Reply-To: <p5@x>\r\nReferences: <p0@x> <p5@x>\r\n") && partsOf(t.raw()).text.endsWith("> real last"), "the draft is neither answered nor quoted: " + t.raw().slice(0, 300));
+  assert(!t.seen.some((c) => c.path.startsWith("messages/d9")), "the draft is not fetched");
+  // a long References chain is folded between ids, every line within 78 characters; it reads back whole
+  const chain = Array.from({ length: 30 }, (_, i) => `<a-rather-long-message-id-${i}@mail.example.org>`);
+  t = mk([inc("p6", "<p6@x>", { References: chain.join(" ") })], { p6: { id: "p6", payload: { mimeType: "text/plain", body: { data: b64u("x") }, headers: hdrs({}) } } });
+  await t.ops.reply("tQ", "ok");
+  const head = t.raw().slice(0, t.raw().indexOf("\r\nMIME-Version"));
+  assert(head.split("\r\n").every((l) => l.length <= 78), "folded: " + head.split("\r\n").map((l) => l.length).join(","));
+  assert.equal(head.slice(head.indexOf("References: ") + 12).replace(/\r\n /g, " "), [...chain, "<p6@x>"].join(" "));
+  assert(!t.seen.some((c) => /send/i.test(c.path)), "nothing sends");
+  console.log("reply: the quote's fallbacks, a draft on the thread, a folded References: pass");
+}
+
+// cleanQuotedHtml (swg-tasks rev10 B3): nothing active survives, the rest does
+{
+  const c = cleanQuotedHtml;
+  assert.equal(c("<p>plain <b>bold</b> &amp; <i>it</i></p>"), "<p>plain <b>bold</b> &amp; <i>it</i></p>", "harmless html is what it was");
+  assert.equal(c("a<script>x</script>b<SCRIPT type='x'>y</SCRIPT >c<style>p{}</style>d<iframe src=x>z</iframe>e<object data=x><param></object>f<embed src=x>g<form action=x><input name=q></form>h"), "abcdefgh", "script, style, iframe, object, embed, form: out with their content");
+  assert.equal(c("keep<script>never closed <b>x</b>"), "keep", "an unclosed script takes the rest");
+  assert.equal(c("a<form action=x>b <b>c</b>"), "ab <b>c</b>", "an unclosed form loses its tag only");
+  assert.equal(c("<html><head><meta charset=utf-8><body><p>a head that never closes</p>"), "<p>a head that never closes</p>", "an unclosed head too");
+  assert.equal(c("a</script>b</form>c"), "abc", "a stray end tag of a dropped element goes");
+  assert.equal(c('<a href="https://x.de" onclick="x()" ONMOUSEOVER=y() onload=\'z("a")\'>l</a>'), '<a href="https://x.de">l</a>', "on*= attributes out, quoted or not");
+  assert.equal(c('<a title="a > b" onclick="x()">l</a>'), '<a title="a > b">l</a>', "a > inside a quoted value does not end the tag");
+  assert.equal(c("<img src=x onerror=alert(1)>"), '<img src="x">', "an unquoted handler goes, the tag is written again");
+  for (const bad of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', ' java\tscript:alert(1)', 'java&#115;cript:alert(1)', 'jav&#x61;script&colon;alert(1)', 'java&NewLine;script:alert(1)', 'vbscript:x']) {
+    assert.equal(c(`<a href="${bad}" class="k">l</a>`), '<a class="k">l</a>', "a javascript: url goes, however it is spelt: " + bad);
+  }
+  assert.equal(c('<div style="background:url(javascript:x)">a</div><p style="color:red">b</p>'), '<div>a</div><p style="color:red">b</p>', "a style that holds one goes, another style stays");
+  assert.equal(c('<img src="cid:ii_abc123" alt="x"><img src="https://x.de/a.png">'), '<img src="cid:ii_abc123" alt="x"><img src="https://x.de/a.png">', "cid: images stay as they are");
+  assert.equal(c("<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>T</title><link rel=stylesheet href=x></head><body class=b><!-- note --><p>x</p><?xml version='1.0'?></body></html>"), "<p>x</p>", "the document shell is unwrapped, comments go");
+  assert.equal(c("1 < 2 and <3 <b>ok</b>"), "1 &lt; 2 and &lt;3 <b>ok</b>", "a < that opens no tag is text");
+  assert.equal(c('<p class=a id="b" hidden data-x=\'he said "hi"\'>x<br/></p>'), '<p class="a" id="b" hidden data-x=\'he said "hi"\'>x<br /></p>', "attributes are written again as they were read");
+  assert.equal(c('<a href="x" onclick="never ends>text'), "", "a tag that never ends takes the rest");
+  assert.equal(c("<svg><script>x</script><circle r=1 onclick=x /></svg>"), '<svg><circle r="1" /></svg>', "inside svg too");
+  assert.equal(c(null), "");
+  { // a mail built to be slow is not: 20 000 forms that never close, 300 000 stray "<"
+    const t0 = performance.now(); // (a monotonic clock: the wall clock of a test machine may step)
+    assert.equal(c("<form>x".repeat(20000)), "x".repeat(20000));
+    assert.equal(c("<".repeat(300000), 12), "&lt;&lt;&lt;<br>[…]");
+    assert(performance.now() - t0 < 2000, "linear in the input: " + Math.round(performance.now() - t0) + " ms");
+  }
+  // the cut: 200 KB of html, a visible mark, never inside a tag or an entity
+  assert.equal(QUOTE_HTML_MAX, 200 * 1024);
+  const big = "<p>" + "x".repeat(1000) + "</p>";
+  const cut = c(big.repeat(300));
+  assert(cut.length <= QUOTE_HTML_MAX + 10 && cut.endsWith("<br>[…]"), "cut at 200 KB with the mark: " + cut.length + " " + cut.slice(-20));
+  assert.equal(c(big.repeat(100)), big.repeat(100), "under the limit: whole, no mark");
+  assert.equal(c('<p>abc</p><a href="https://x.de/long">l</a>', 12), "<p>abc</p><br>[…]", "a tag that does not fit is left out whole");
+  assert.equal(c("<p>abcdefgh</p>", 8), "<p>abcde<br>[…]", "text is cut where the limit falls");
+  assert.equal(c("<p>ab&amp;cd</p>", 8), "<p>ab<br>[…]", "not inside an entity");
+  // the wrapper and the two readers of a draft's quote
+  assert.equal(gmailQuoteHtml('On Mon, "A, B" <a@x> wrote:', "<p>q</p>"), QUOTE_OPEN + "On Mon, &quot;A, B&quot; &lt;a@x&gt; wrote:" + QUOTE_BQ + "<p>q</p>" + QUOTE_END);
+  assert.equal(htmlQuoteBlock("<p>new</p>\n" + gmailQuoteHtml("On x wrote:", "<p>q</p>")), gmailQuoteHtml("On x wrote:", "<p>q</p>"));
+  assert.equal(htmlQuoteBlock('<div dir="ltr">hi</div><br><div class="gmail_quote"><div class="gmail_attr">On … wrote:<br></div><blockquote class="gmail_quote">q</blockquote></div>'),
+    '<div class="gmail_quote"><div class="gmail_attr">On … wrote:<br></div><blockquote class="gmail_quote">q</blockquote></div>', "Gmail's older wrapper too");
+  assert.equal(htmlQuoteBlock('<p>x</p><blockquote class="gmail_quote">q</blockquote><div class="gmail_quote_container">y</div>'), "", "a blockquote alone, or another class, is no quote block");
+  assert.equal(htmlQuoteBlock("<p>a</p><blockquote>b</blockquote>"), "");
+  assert.deepEqual(textQuoteTail("new text\n\nOn Mon, A <a@x> wrote:\n> one\n> two\n"), { head: "new text", tail: "On Mon, A <a@x> wrote:\n> one\n> two" });
+  assert.deepEqual(textQuoteTail("new\n\nOn Mon, Nov 2, 2026 at 10:00 AM A <a@x>\nwrote:\n\n> one\n>\n> two"), { head: "new", tail: "On Mon, Nov 2, 2026 at 10:00 AM A <a@x>\nwrote:\n\n> one\n>\n> two" }, "Gmail's own wrapped attribution");
+  assert.deepEqual(textQuoteTail("line\n> a quote without attribution"), { head: "line", tail: "> a quote without attribution" });
+  assert.deepEqual(textQuoteTail("> quoted first\nthen my answer"), { head: "> quoted first\nthen my answer", tail: "" }, "a quote that is not the tail is the writer's own");
+  assert.deepEqual(textQuoteTail("no quote at all\n"), { head: "no quote at all", tail: "" });
+  console.log("the quote: cleanQuotedHtml, the 200 KB cut, Gmail's wrapper, the readers: pass");
 }
 
 // reply with cc / bcc, and without the quote
@@ -174,7 +311,7 @@ const ops = createDraftOps(api);
     to: "Counter Party <cp@x.de>", subject: "Re: Hello", cc: "Third <t@x.de>", bcc: "Me <me@x.de>", reply_to: "replies@x.de",
     date: "Tue, 3 Nov 2026 09:00:00 +0100", saved: "2026-11-03T08:00:00.000Z",
     rfc_message_id: "<draft1@mail.gmail.com>", in_reply_to: "<mid9@x>", references: "<mid1@x> <mid9@x>",
-    labels: ["DRAFT"], size: 2345, has_html: true,
+    labels: ["DRAFT"], size: 2345, has_html: true, has_quote: false,
     attachments: [{ id: "attK", name: "keep.pdf", mime: "application/pdf", size: 7 }], inline_count: 1,
     body: "Hi & bye", body_chars: 8, body_truncated: false }, JSON.stringify(r));
   // a long body is cut at 4000 and says so; full returns all of it; a bare draft has quiet defaults
@@ -184,8 +321,8 @@ const ops = createDraftOps(api);
   assert.deepEqual([cut.body.length, cut.body_chars, cut.body_truncated, cut.full], [4000, 5000, true, undefined]);
   const whole = await createDraftOps(longApi).get("drL", { full: true });
   assert.deepEqual([whole.body.length, whole.body_chars, whole.body_truncated, whole.full], [5000, 5000, false, true]);
-  assert.deepEqual([cut.subject, cut.thread_id, cut.saved, cut.rfc_message_id, cut.references, cut.labels, cut.size, cut.has_html, cut.inline_count, cut.attachments],
-    ["Grüße", null, "", "", "", [], 0, false, 0, []], "a draft with nothing else: " + JSON.stringify({ ...cut, body: "" }));
+  assert.deepEqual([cut.subject, cut.thread_id, cut.saved, cut.rfc_message_id, cut.references, cut.labels, cut.size, cut.has_html, cut.has_quote, cut.inline_count, cut.attachments],
+    ["Grüße", null, "", "", "", [], 0, false, false, 0, []], "a draft with nothing else: " + JSON.stringify({ ...cut, body: "" }));
   assert.equal(mailInlineCount({ parts: [{ mimeType: "text/plain", headers: hdrs({ "Content-Disposition": "inline" }), body: { data: "eA" } },
     { mimeType: "image/png", filename: "l.png", headers: hdrs({ "Content-ID": "<l>" }), body: { attachmentId: "2" } },
     { mimeType: "image/gif", headers: hdrs({ "Content-Disposition": "inline" }), body: { data: "eA" } },
@@ -211,6 +348,64 @@ const ops = createDraftOps(api);
   const mime2 = b64url(calls.filter((c) => c.method === "PUT").pop().body.message.raw);
   assert(mime2.includes("To: other@x.de\r\n") && mime2.includes("Subject: New subject\r\n") && !/^Cc:/m.test(mime2) && mime2.includes("Bcc: Me <me@x.de>\r\n"), "to/subject replaced, cc cleared, bcc kept: " + mime2.slice(0, 300));
   console.log("update: pass");
+}
+
+// update keeps the quote a draft holds (swg-tasks rev10 B3): the html is the
+// new text's html plus the div.gmail_quote block unchanged; the text keeps
+// its "> " tail unless the new text brings one; get says has_quote
+{
+  const block = gmailQuoteHtml("On Tue, 3 Nov 2026 08:30:00 +0100, Scott Greenwald <scottgwald@gmail.com> wrote:", M2_CLEAN);
+  const tail = "On Tue, 3 Nov 2026 08:30:00 +0100, Scott Greenwald <scottgwald@gmail.com> wrote:\n> My own last message\n> second line";
+  const qCalls = [];
+  const held = { text: "first version\n\n" + tail, html: "<p>first version</p>\n" + block };
+  const qApi = async (path, opts = {}) => {
+    qCalls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    if (path === "drafts/dQ?format=full") return { id: "dQ", message: { id: "mQ", threadId: "tQ", payload: { mimeType: "multipart/mixed",
+      headers: hdrs({ From: "Scott <me@x.de>", To: "cp@x.de", Subject: "Re: Hello", "In-Reply-To": "<mid9@x>", References: "<mid0@x> <mid1@x> <mid9@x>" }),
+      parts: [{ mimeType: "multipart/alternative", parts: [
+        { mimeType: "text/plain", body: { data: b64u(held.text) } }, { mimeType: "text/html", body: { data: b64u(held.html) } }] },
+      { mimeType: "application/pdf", filename: "keep.pdf", body: { attachmentId: "attQ", size: 7 } }] } } };
+    if (path === "messages/mQ/attachments/attQ") return { size: 7, data: b64u("PDFDATA") };
+    return { id: "dQ", message: { threadId: "tQ" } };
+  };
+  const qOps = createDraftOps(qApi);
+  const lastPut = () => b64url(qCalls.filter((c) => c.method === "PUT").pop().body.message.raw);
+  const got = await qOps.get("dQ");
+  assert.deepEqual([got.has_quote, got.has_html, got.body], [true, true, held.text], "get: has_quote, the body with its tail");
+  // a new text without a quote: the tail and the block stay
+  await qOps.update("dQ", "second version\n\nwith two paragraphs");
+  let parts = partsOf(lastPut());
+  assert.equal(parts.text, "second version\n\nwith two paragraphs\n\n" + tail, JSON.stringify(parts.text));
+  assert.equal(parts.html, "<p>second version</p>\n<p>with two paragraphs</p>\n" + block, parts.html);
+  assert(lastPut().includes("In-Reply-To: <mid9@x>\r\nReferences: <mid0@x> <mid1@x> <mid9@x>\r\n") && lastPut().includes('filename="keep.pdf"'), "thread headers and the attachment as before");
+  // the body read with get, edited and handed back (it carries the tail): the quote stands once, in both parts
+  await qOps.update("dQ", got.body.replace("first version", "third version"));
+  parts = partsOf(lastPut());
+  assert.equal(parts.text, "third version\n\n" + tail);
+  assert.equal(parts.html, "<p>third version</p>\n" + block, "the tail is not rendered a second time: " + parts.html);
+  assert.equal((parts.html.match(/gmail_quote_container/g) || []).length, 1);
+  // … also when get had cut the body short (inside the quote): the whole tail is back, once
+  await qOps.update("dQ", "fourth version\n\n" + tail.slice(0, tail.length - 9));
+  parts = partsOf(lastPut());
+  assert.deepEqual([parts.text, parts.html], ["fourth version\n\n" + tail, "<p>fourth version</p>\n" + block], JSON.stringify(parts.text));
+  // a new text that ends in a "> " line of its own (not the draft's quote): it is the writer's, in both parts, and the quote follows
+  await qOps.update("dQ", "see what she wrote:\n> something else entirely");
+  parts = partsOf(lastPut());
+  assert.equal(parts.text, "see what she wrote:\n> something else entirely\n\n" + tail);
+  assert.equal(parts.html, "<p>see what she wrote:<blockquote>something else entirely</blockquote></p>\n" + block, parts.html);
+  // a draft without a quote is rebuilt from its text, as it always was
+  assert.deepEqual(keepDraftQuote({ mimeType: "text/plain", body: { data: b64u("plain") } }, "new"), { text: "new", html: undefined });
+  assert.deepEqual(keepDraftQuote({ mimeType: "multipart/alternative", parts: [{ mimeType: "text/plain", body: { data: b64u("a\n> b") } }, { mimeType: "text/html", body: { data: b64u("<p>a<blockquote>b</blockquote></p>") } }] }, "new"),
+    { text: "new", html: undefined }, "a bare blockquote (a draft of before) is no kept quote");
+  // a draft Gmail itself saved: its wrapper, a text tail with a blank line after the attribution
+  held.html = '<div dir="ltr">typed in Gmail</div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, Nov 2, 2026 at 10:00 AM A &lt;<a href="mailto:a@x">a@x</a>&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">orig</div></blockquote></div>';
+  held.text = "typed in Gmail\n\nOn Mon, Nov 2, 2026 at 10:00 AM A <a@x> wrote:\n\n> orig\n";
+  await qOps.update("dQ", "retyped");
+  parts = partsOf(lastPut());
+  assert.equal(parts.text, "retyped\n\nOn Mon, Nov 2, 2026 at 10:00 AM A <a@x> wrote:\n\n> orig");
+  assert.equal(parts.html, "<p>retyped</p>\n" + held.html.slice(held.html.indexOf('<div class="gmail_quote')), "Gmail's own block, byte for byte");
+  assert(!qCalls.some((c) => /send/i.test(c.path)), "nothing sends");
+  console.log("update keeps the quote; get has_quote: pass");
 }
 
 // delete

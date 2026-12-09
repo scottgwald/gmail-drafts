@@ -209,10 +209,24 @@ function mimeNameParam(key, name) {
 // name as an RFC 2231 parameter (mimeHeaderEncode, mimeNameParam); in an
 // address header a non-ASCII display name is encoded, the address never
 // (mimeAddressEncode).
+// opts.html (swg-tasks rev10 B3): the html part as the caller built it — a
+// reply's new text plus the quoted message in Gmail's own wrapper — instead
+// of the html derived from bodyText. A References chain is folded between
+// its ids (CRLF + blank) once the line passes 78 characters.
 const ADDRESS_HEADER_RE = /^(from|to|cc|bcc|reply-to|sender)$/i;
+const foldIds = (key, value) => {
+  const ids = String(value).replace(/[\r\n]+/g, " ").trim().split(/\s+/);
+  let line = `${key}:`, out = "";
+  for (const id of ids) {
+    if (line.length + 1 + id.length > 78 && line !== `${key}:`) { out += line + "\r\n"; line = " " + id; } else line += " " + id;
+  }
+  return (out + line).slice(key.length + 2);
+};
 export function gmailRawMime(headers, bodyText, opts = {}) {
   const lines = [];
-  for (const [k, v] of headers) if (v) lines.push(`${k}: ${/^subject$/i.test(k) ? mimeHeaderEncode(v) : ADDRESS_HEADER_RE.test(k) ? mimeAddressEncode(v) : v}`);
+  for (const [k, v] of headers) {
+    if (v) lines.push(`${k}: ${/^subject$/i.test(k) ? mimeHeaderEncode(v) : ADDRESS_HEADER_RE.test(k) ? mimeAddressEncode(v) : /^references$/i.test(k) ? foldIds(k, v) : v}`);
+  }
   lines.push("MIME-Version: 1.0");
   const alt = boundary("alt");
   const altPart = [
@@ -220,7 +234,7 @@ export function gmailRawMime(headers, bodyText, opts = {}) {
     `--${alt}`, 'Content-Type: text/plain; charset="UTF-8"; format=flowed; delsp=yes', "Content-Transfer-Encoding: quoted-printable", "",
     quotedPrintable(flowedText(bodyText)),
     `--${alt}`, 'Content-Type: text/html; charset="UTF-8"', "Content-Transfer-Encoding: quoted-printable", "",
-    quotedPrintable(htmlOfText(bodyText)),
+    quotedPrintable(typeof opts.html === "string" && opts.html ? opts.html : htmlOfText(bodyText)),
     `--${alt}--`,
   ];
   const files = Array.isArray(opts.attachments) ? opts.attachments : [];
@@ -330,6 +344,174 @@ const draftFields = (m) => ({
   attachments: mailAttachments(m.payload),
 });
 
+// ── The quoted message (swg-tasks rev10 B3) ────────────────────────────────
+
+// A foreign message's html, made fit to stand inside a draft: nothing
+// active survives. <script>, <style>, <iframe>, <object>, <form> go with
+// their content (an unclosed one takes the rest with it; an unclosed <form>,
+// <head> or <title> only its tag), <embed> goes; every on*= attribute goes; an attribute whose
+// value is a javascript: (or vbscript:) url goes, however it is spelt
+// (entities, blanks, case), and a style that holds one; comments, the
+// doctype and processing instructions go. The document shell is unwrapped —
+// <head> and <title> with their content, the <html>, <body>, <meta>, <link>
+// and <base> tags — because the result is put inside a <blockquote>. Every
+// other tag is written again from its parsed attributes (so what was
+// checked is what a browser reads); text is kept as it is, a "<" that opens
+// no tag becomes &lt;. cid: images stay as they are. The result is cut at
+// `max` characters (200 KB by default), between tags or inside text, with a
+// visible "[…]" after the cut.
+export const QUOTE_HTML_MAX = 200 * 1024;
+const QUOTE_DROP_CONTENT = new Set(["script", "style", "iframe", "object", "form", "head", "title"]);
+const QUOTE_DROP_TAG = new Set(["embed", "html", "body", "meta", "link", "base"]);
+const QUOTE_DROP_REST = new Set(["script", "style", "iframe", "object"]); // unclosed: the rest of the html is theirs
+const attrValueNorm = (v) => String(v)
+  .replace(/&#x([0-9a-f]+);?/gi, (m, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch { return ""; } })
+  .replace(/&#(\d+);?/g, (m, d) => { try { return String.fromCodePoint(+d); } catch { return ""; } })
+  .replace(/&(colon|tab|newline|amp|lpar);?/gi, (m, k) => ({ colon: ":", tab: "", newline: "", amp: "&", lpar: "(" })[k.toLowerCase()])
+  .replace(/[\u0000- \u007f-\u009f​-‍﻿]+/g, "").toLowerCase();
+function quoteAttrOk(name, value) {
+  if (/^on/.test(name)) return false;
+  if (value == null) return true;
+  const v = attrValueNorm(value);
+  if (/^(javascript|vbscript):/.test(v)) return false;
+  if (name === "style" && /(javascript|vbscript):|expression\(/.test(v)) return false;
+  return true;
+}
+export function cleanQuotedHtml(html, max = QUOTE_HTML_MAX) {
+  const src = String(html == null ? "" : html);
+  const n = src.length;
+  let out = "", i = 0, cut = false;
+  const text = (t) => {
+    if (out.length + t.length <= max) { out += t; return; }
+    out += t.slice(0, Math.max(0, max - out.length)).replace(/&[#\w]{0,12}$/, "");
+    cut = true;
+  };
+  const tag = (t) => { if (out.length + t.length <= max) out += t; else cut = true; };
+  const open = /<(\/?)([a-zA-Z][^\s/>]*)/y;
+  const noEnd = new Set();
+  while (i < n && !cut) {
+    const lt = src.indexOf("<", i);
+    if (lt === -1) { text(src.slice(i)); break; }
+    if (lt > i) { text(src.slice(i, lt)); if (cut) break; }
+    i = lt;
+    if (src.startsWith("<!--", i)) { const e = src.indexOf("-->", i + 4); i = e === -1 ? n : e + 3; continue; }
+    if (src[i + 1] === "!" || src[i + 1] === "?") { const e = src.indexOf(">", i); i = e === -1 ? n : e + 1; continue; }
+    open.lastIndex = i;
+    const m = open.exec(src);
+    if (!m) { text("&lt;"); i++; continue; }
+    const closing = m[1] === "/", name = m[2].toLowerCase();
+    // the attributes, as a browser reads them: quoted values may hold ">"
+    let j = i + m[0].length, selfClose = false, whole = true;
+    const attrs = [];
+    for (;;) {
+      while (j < n && /[\s/]/.test(src[j])) { selfClose = src[j] === "/"; j++; }
+      if (j >= n) { whole = false; break; }
+      if (src[j] === ">") { j++; break; }
+      selfClose = false;
+      const a0 = j;
+      j++;
+      while (j < n && !/[\s/>=]/.test(src[j])) j++;
+      const an = src.slice(a0, j).toLowerCase();
+      let k = j;
+      while (k < n && /\s/.test(src[k])) k++;
+      if (src[k] !== "=") { attrs.push([an, null]); continue; }
+      k++;
+      while (k < n && /\s/.test(src[k])) k++;
+      if (k >= n) { whole = false; break; }
+      const q = src[k];
+      if (q === '"' || q === "'") {
+        const e = src.indexOf(q, k + 1);
+        if (e === -1) { whole = false; break; }
+        attrs.push([an, src.slice(k + 1, e), q]);
+        j = e + 1;
+      } else {
+        let e = k;
+        while (e < n && !/[\s>]/.test(src[e])) e++;
+        attrs.push([an, src.slice(k, e), '"']);
+        j = e;
+      }
+    }
+    if (!whole) { i = n; break; } // a tag that never ends: the rest is its
+    i = j;
+    if (QUOTE_DROP_CONTENT.has(name)) {
+      if (closing || noEnd.has(name)) continue;
+      const end = new RegExp("</" + name + "\\b[^>]*>", "gi");
+      end.lastIndex = i;
+      const e = end.exec(src);
+      if (e) i = e.index + e[0].length; else if (QUOTE_DROP_REST.has(name)) i = n; else noEnd.add(name); // (no end tag ahead: none for the next one either)
+      continue;
+    }
+    if (QUOTE_DROP_TAG.has(name)) continue;
+    if (closing) { tag(`</${name}>`); continue; }
+    let t = "<" + name;
+    for (const [an, av, q] of attrs) {
+      if (!/^[^\s"'<>=`]+$/.test(an) || !quoteAttrOk(an, av)) continue;
+      t += av == null ? ` ${an}` : q === "'" ? ` ${an}='${av}'` : ` ${an}="${av.replace(/"/g, "&quot;")}"`;
+    }
+    tag(t + (selfClose ? " />" : ">"));
+  }
+  return cut ? out + "<br>[…]" : out;
+}
+const escHtml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// The quote the way Gmail's own reply writes it — the wrapper Gmail folds
+// behind its three dots: the attribution line, then the quoted message's
+// html in a blockquote. attribution is plain text ("On <date>, <who>
+// wrote:"), innerHtml is html that is already clean.
+export function gmailQuoteHtml(attribution, innerHtml) {
+  return '<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">' + escHtml(attribution) + "<br></div>"
+    + '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">'
+    + innerHtml + "</blockquote></div>";
+}
+// The quote a draft's html part already holds: everything from its first
+// <div class="… gmail_quote …"> to the end of the part ("" when there is
+// none) — Gmail's own wrapper and this module's are the same element.
+const GMAIL_QUOTE_DIV_RE = /<div\b[^>]*\bclass\s*=\s*(?:"(?:[^"]*\s)?gmail_quote(?:\s[^"]*)?"|'(?:[^']*\s)?gmail_quote(?:\s[^']*)?')[^>]*>/i;
+export function htmlQuoteBlock(html) {
+  const h = String(html == null ? "" : html);
+  const m = GMAIL_QUOTE_DIV_RE.exec(h);
+  return m ? h.slice(m.index) : "";
+}
+// A plain-text body cut into what was written and the quote below it: the
+// tail is the run of "> " lines the text ends with, with its attribution
+// line ("On … wrote:", one or two lines, a blank line between allowed).
+// → { head, tail } — tail "" when the text ends in no quote.
+export function textQuoteTail(text) {
+  const lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n");
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end--;
+  let k = end;
+  while (k > 0 && /^>/.test(lines[k - 1])) k--;
+  if (k === end) return { head: lines.slice(0, end).join("\n"), tail: "" };
+  let a = k;
+  while (a > 0 && k - a < 2 && lines[a - 1].trim() === "") a--;
+  if (a > 0 && /wrote:\s*$/.test(lines[a - 1])) {
+    a--;
+    if (!/^On\s/.test(lines[a]) && a > 0 && /^On\s/.test(lines[a - 1])) a--;
+    k = a;
+  }
+  return { head: lines.slice(0, k).join("\n").replace(/\s+$/, ""), tail: lines.slice(k, end).join("\n") };
+}
+// What a rebuilt draft keeps of its quote (update, and the worker's attach):
+// when the draft's html part holds a div.gmail_quote, the new html is the
+// new text's html plus that block unchanged, and the text ends with the
+// "> " tail the draft had. A new text that brings that tail itself (the
+// body as get returned it, edited and handed back — whole, or cut short by
+// get's 4000 characters) has it taken off first, so the quote stands once
+// in each part; a "> " ending of its own that is not the draft's quote is
+// the writer's text and stays. → { text, html } for gmailRawMime (html
+// undefined when the draft holds no quote: the html is derived from the
+// text, as it always was).
+export function keepDraftQuote(payload, bodyText) {
+  const block = htmlQuoteBlock(mailPartText(payload, "text/html"));
+  if (!block) return { text: bodyText, html: undefined };
+  const kept = textQuoteTail(mailPartText(payload, "text/plain")).tail;
+  const mine = textQuoteTail(bodyText);
+  const norm = (t) => t.split("\n").map((l) => l.replace(/\s+$/, "")).join("\n");
+  const brings = !!mine.tail && !!kept && norm(kept).startsWith(norm(mine.tail));
+  const written = brings ? mine.head : String(bodyText).replace(/\s+$/, "");
+  return { text: kept ? `${written}\n\n${kept}` : bodyText, html: `${htmlOfText(written)}\n${block}` };
+}
+
 // ── REST adapter ───────────────────────────────────────────────────────────
 
 // Builds an `api(path, opts)` for one account from a token getter. Reads the
@@ -366,20 +548,29 @@ export function createDraftOps(api) {
     return files;
   }
 
-  // The answered message quoted below the body, the way Gmail's own reply
-  // does it: "On <date>, <name> wrote:" and "> " lines (D4 b).
+  // The quoted message below the body, the way Gmail's own reply does it
+  // (D4 b; swg-tasks rev10 B3): as text, "On <date>, <name> wrote:" and
+  // "> " lines; as html, Gmail's wrapper around the message's own html part,
+  // cleaned (cleanQuotedHtml) — or around the html of its text when it has
+  // none. → { text, html }, or null when the message has no body.
   async function quoteOf(msg) {
     let full;
     try {
       full = await api(`messages/${enc(msg.id)}?format=full`);
     } catch {
-      return "";
+      return null;
     }
     const text = mailBodyText(full.payload).trim();
-    if (!text) return "";
+    const own = mailPartText(full.payload, "text/html");
+    if (!text && !own.trim()) return null;
     const date = mailHeader(full, "Date") || mailHeader(msg, "Date");
-    const who = mailHeader(full, "From") || mailHeader(msg, "From");
-    return `On ${date ? date + ", " : ""}${who} wrote:\n` + text.split("\n").map((l) => "> " + l).join("\n");
+    const who = mimeAddressDecode(mailHeader(full, "From") || mailHeader(msg, "From"));
+    const attribution = `On ${date ? date + ", " : ""}${who} wrote:`;
+    const inner = (own.trim() && cleanQuotedHtml(own).trim()) || htmlOfText(text);
+    return {
+      text: `${attribution}\n` + (text || mailHtmlToText(inner)).split("\n").map((l) => "> " + l).join("\n"),
+      html: gmailQuoteHtml(attribution, inner),
+    };
   }
 
   // Reply DRAFT on a thread. To targets the last message from the OTHER side
@@ -387,15 +578,22 @@ export function createDraftOps(api) {
   // yourself whenever you spoke last. Threading headers chain to the thread's
   // latest message, and From adopts the send-as identity already used on the
   // thread, so alias-run threads keep their alias. opts: cc, bcc (D4 a);
-  // quote (default true): the answered message below the body (D4 b) — the
+  // quote (default true): the quoted message below the body (D4 b) — the
   // caller's cap applies to bodyText alone.
   // A thread with no incoming message (only your own): the draft follows up
   // on your last message and goes to the people IT went to — its To, and its
   // Cc unless opts.cc names one — not to you (own_thread: true in the answer).
+  // swg-tasks rev10 B3: the message quoted is the thread's LAST one (your
+  // own, when you wrote last) — the one the draft answers by In-Reply-To —
+  // in Gmail's format (quoteOf). References is that message's own chain,
+  // then its Message-ID. A draft that sits on the thread is no message of
+  // it: it is neither answered nor quoted, and nobody is addressed from it.
   async function reply(threadId, bodyText, opts = {}) {
-    const t = await api(`threads/${enc(threadId)}?format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=Date`);
-    const msgs = t.messages || [];
-    if (!msgs.length) throw new Error("empty thread");
+    const t = await api(`threads/${enc(threadId)}?format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=Date&metadataHeaders=References`);
+    const all = t.messages || [];
+    if (!all.length) throw new Error("empty thread");
+    const real = all.filter((m) => !(m.labelIds || []).includes("DRAFT"));
+    const msgs = real.length ? real : all;
     const sent = (m) => (m.labelIds || []).includes("SENT");
     const incoming = [...msgs].reverse().find((m) => !sent(m));
     const counter = incoming || msgs[msgs.length - 1];
@@ -407,12 +605,15 @@ export function createDraftOps(api) {
     let subject = mimeHeaderDecode(mailHeader(last, "Subject") || mailHeader(counter, "Subject") || "");
     if (!/^re:/i.test(subject)) subject = `Re: ${subject}`;
     const msgId = mailHeader(last, "Message-ID");
+    const refs = [];
+    for (const id of `${mailHeader(last, "References")} ${msgId}`.split(/\s+/)) if (id && !refs.includes(id)) refs.push(id);
     const from = lastSent ? mailHeader(lastSent, "From") : "";
-    const quote = opts.quote === false ? "" : await quoteOf(counter);
+    const quote = opts.quote === false ? null : await quoteOf(last);
     const raw = gmailRawMime([
       ["From", from], ["To", to], ["Cc", cc], ["Bcc", opts.bcc || ""], ["Subject", subject],
-      ["In-Reply-To", msgId], ["References", msgId],
-    ], quote ? `${String(bodyText).replace(/\s+$/, "")}\n\n${quote}` : bodyText);
+      ["In-Reply-To", msgId], ["References", refs.join(" ")],
+    ], quote ? `${String(bodyText).replace(/\s+$/, "")}\n\n${quote.text}` : bodyText,
+    quote ? { html: `${htmlOfText(bodyText)}\n${quote.html}` } : {});
     // threadId is required or the draft is orphaned off-thread.
     const d = await api("drafts", { method: "POST", body: JSON.stringify({ message: { threadId, raw } }) });
     return { draftId: d.id, to, subject, ...(from ? { from } : {}), ...(cc ? { cc } : {}), ...(opts.bcc ? { bcc: opts.bcc } : {}), quoted: !!quote, ...(own ? { own_thread: true } : {}) };
@@ -450,7 +651,8 @@ export function createDraftOps(api) {
   // One draft, with everything about it (swg-tasks rev8 B5): both ids (the
   // Gmail message id and the RFC 822 Message-ID), the threading headers,
   // when it was last saved, its labels and size, whether it has an html
-  // part, its attachments and the count of inline parts. The body is cut at
+  // part, whether that part holds a quote (has_quote: a div.gmail_quote —
+  // swg-tasks rev10 B3), its attachments and the count of inline parts. The body is cut at
   // 4000 characters and says so (body_truncated, body_chars = the real
   // length); opts.full returns all of it.
   async function get(draftId, opts = {}) {
@@ -464,6 +666,7 @@ export function createDraftOps(api) {
       cc: f.cc, bcc: f.bcc, reply_to: f.reply_to, date: f.date, saved: savedAt(m),
       rfc_message_id: mailHeader(m, "Message-ID"), in_reply_to: f.in_reply_to, references: mailHeader(m, "References"),
       labels: m.labelIds || [], size: m.sizeEstimate || 0, has_html: hasHtmlPart(m.payload),
+      has_quote: !!htmlQuoteBlock(mailPartText(m.payload, "text/html")),
       attachments: f.attachments, inline_count: mailInlineCount(m.payload),
       body: whole ? body : body.slice(0, 4000), body_chars: body.length, body_truncated: !whole && body.length > 4000,
       ...(whole ? { full: true } : {}) };
@@ -473,9 +676,12 @@ export function createDraftOps(api) {
   // while keeping its thread, headers — Cc, Bcc, Reply-To included — and the
   // attachments it carries (D4 d); a naive PUT without threadId silently
   // detaches the draft from its conversation.
+  // swg-tasks rev10 B3: a quote the draft holds stays (keepDraftQuote) — the
+  // new text replaces what was written above it, not the quoted message.
   async function update(draftId, bodyText, to, subject, opts = {}) {
     const cur = await api(`drafts/${enc(draftId)}?format=full`);
     const m = cur.message || {};
+    const kept = keepDraftQuote(m.payload, bodyText);
     const raw = gmailRawMime([
       ["From", mailHeader(m, "From")],
       ["To", to || mailHeader(m, "To")],
@@ -485,7 +691,7 @@ export function createDraftOps(api) {
       ["Subject", subject || mailHeader(m, "Subject")],
       ["In-Reply-To", mailHeader(m, "In-Reply-To")],
       ["References", mailHeader(m, "References")],
-    ], bodyText, { attachments: await attachmentFiles(m) });
+    ], kept.text, { attachments: await attachmentFiles(m), ...(kept.html ? { html: kept.html } : {}) });
     const d = await api(`drafts/${enc(draftId)}`, {
       method: "PUT",
       body: JSON.stringify({ message: { ...(m.threadId ? { threadId: m.threadId } : {}), raw } }),

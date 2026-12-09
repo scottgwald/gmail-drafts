@@ -30,6 +30,17 @@ and `btoa`/`atob` are used.
   draft whenever you spoke last. `From:` is the last `SENT` message's From,
   so alias-run threads keep their alias. In-Reply-To/References chain to the
   newest message; `threadId` is always sent.
+- **reply** quotes the thread's *last* message (your own, when you wrote
+  last) the way Gmail's reply does: `> ` lines in text/plain, and in
+  text/html Gmail's wrapper (`div.gmail_quote` with a `gmail_attr` line and
+  a `blockquote.gmail_quote`) around the message's own html part — which
+  Gmail folds behind its three dots. The foreign html goes through
+  `cleanQuotedHtml` first (no script, style, iframe, object, embed, form,
+  `on*=` attribute or `javascript:` url; cut at 200 KB). `References` is the
+  quoted message's own chain plus its Message-ID. A draft sitting on the
+  thread is not a message of it. `quote: false` leaves the quote out.
+- **update** keeps a quote the draft holds (`keepDraftQuote`): the new text
+  replaces what was written above it; `get` says `has_quote`.
 - **update** re-reads the draft's metadata first and carries `threadId` and
   From/To/Subject/In-Reply-To/References forward; a bare PUT would silently
   detach the draft from its conversation.
