@@ -11,7 +11,10 @@ const api = gmailRestApi(() => getAccessToken());   // one account
 const drafts = createDraftOps(api);
 
 await drafts.reply(threadId, body);        // To = counterparty, From = the thread's send-as alias
+await drafts.reply(threadId, body, { attachments: [{ name, mime, bytes }], html });   // files and an html body in the same call
 await drafts.compose(to, subject, body);
+await drafts.forward({ messageId }, to, body);     // or { threadId }: the original below, its files carried over
+await drafts.attach(draftId, [{ name, mime, bytes }]);
 await drafts.list();                       // { drafts: [{draft_id, thread_id, to, subject}], total }
 await drafts.get(draftId);                 // headers + plain-text body
 await drafts.update(draftId, body, to, subject);   // to/subject optional; keeps threadId + headers
@@ -44,6 +47,20 @@ and `btoa`/`atob` are used.
 - **update** re-reads the draft's metadata first and carries `threadId` and
   From/To/Subject/In-Reply-To/References forward; a bare PUT would silently
   detach the draft from its conversation.
+- **update** and **attach** keep the draft's inline parts (a signature logo,
+  a pasted picture: `multipart/related` around the alternative, each with its
+  Content-ID) and every header they do not write themselves, except the MIME
+  ones and the ones Gmail stamps on each save (Message-ID, Date, Received).
+  **attach** leaves the draft's text and html as they are and replaces a file
+  of the same name.
+- **forward** writes the original below the body the way Gmail's forward
+  does: the "Forwarded message" lines, the message's text, and in the html
+  part its own html (cleaned) inside Gmail's `gmail_quote` wrapper. The
+  original's attachments and inline pictures are carried over; the draft
+  stays on the original's thread.
+- **html**: `reply`, `compose`, `update` and `forward` take the body as html
+  (`opts.html`); it goes through `cleanQuotedHtml`, and the text part is
+  derived from it when no text is given.
 - **delete** tolerates the 204 empty body.
 - **Draft-only by construction.** No function builds a URL containing
   `send`; the test asserts it across the whole lifecycle. Do not add one.

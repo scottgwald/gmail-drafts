@@ -213,6 +213,10 @@ function mimeNameParam(key, name) {
 // reply's new text plus the quoted message in Gmail's own wrapper — instead
 // of the html derived from bodyText. A References chain is folded between
 // its ids (CRLF + blank) once the line passes 78 characters.
+// opts.inline (swg-tasks cov1 G3): [{name, mime, bytes, cid}] — the pictures
+// the html shows by cid: (a signature logo, a pasted picture). They ride in a
+// multipart/related around the alternative, each with its Content-ID; with
+// attachments the related part sits inside the mixed one.
 const ADDRESS_HEADER_RE = /^(from|to|cc|bcc|reply-to|sender)$/i;
 const foldIds = (key, value) => {
   const ids = String(value).replace(/[\r\n]+/g, " ").trim().split(/\s+/);
@@ -238,11 +242,24 @@ export function gmailRawMime(headers, bodyText, opts = {}) {
     `--${alt}--`,
   ];
   const files = Array.isArray(opts.attachments) ? opts.attachments : [];
+  const inline = Array.isArray(opts.inline) ? opts.inline : [];
+  let bodyPart = altPart;
+  if (inline.length) {
+    const rel = boundary("rel");
+    bodyPart = [`Content-Type: multipart/related; boundary="${rel}"`, "", `--${rel}`, ...altPart];
+    for (const f of inline) {
+      const cid = String(f.cid || "").replace(/^<|>$/g, "").replace(/[\r\n]+/g, "");
+      bodyPart.push(`--${rel}`, `Content-Type: ${f.mime || "application/octet-stream"}; ${mimeNameParam("name", f.name || "inline")}`,
+        `Content-Disposition: inline; ${mimeNameParam("filename", f.name || "inline")}`, ...(cid ? [`Content-ID: <${cid}>`, `X-Attachment-Id: ${cid}`] : []),
+        "Content-Transfer-Encoding: base64", "", bytesToB64(f.bytes));
+    }
+    bodyPart.push(`--${rel}--`);
+  }
   if (!files.length) {
-    lines.push(...altPart);
+    lines.push(...bodyPart);
   } else {
     const mixed = boundary("mixed");
-    lines.push(`Content-Type: multipart/mixed; boundary="${mixed}"`, "", `--${mixed}`, ...altPart);
+    lines.push(`Content-Type: multipart/mixed; boundary="${mixed}"`, "", `--${mixed}`, ...bodyPart);
     for (const f of files) {
       lines.push(`--${mixed}`, `Content-Type: ${f.mime || "application/octet-stream"}; ${mimeNameParam("name", f.name)}`,
         `Content-Disposition: attachment; ${mimeNameParam("filename", f.name)}`, "Content-Transfer-Encoding: base64", "", bytesToB64(f.bytes));
@@ -304,19 +321,36 @@ export function mailBodyText(payload) {
 
 // The real attachments of a message: parts with a file name and an
 // attachment id, inline ones (a Content-ID, an inline disposition) left out.
-export function mailAttachments(payload) {
+// opts.inline (swg-tasks cov1 G2): the inline ones are listed too, marked
+// inline: true — a picture inside the body can be asked for like a file.
+export function mailAttachments(payload, opts = {}) {
   const out = [];
   const walk = (p) => {
     if (!p) return;
     const hdr = (n) => ((p.headers || []).find((h) => h.name.toLowerCase() === n.toLowerCase()) || {}).value || "";
-    if (p.filename && p.body && p.body.attachmentId) {
-      const inline = /^inline/i.test(hdr("Content-Disposition")) || !!hdr("Content-ID");
+    const inline = /^inline/i.test(hdr("Content-Disposition")) || !!hdr("Content-ID");
+    if (p.body && p.body.attachmentId && (p.filename || (inline && opts.inline))) {
       if (!inline) out.push({ id: p.body.attachmentId, name: p.filename, mime: p.mimeType || "application/octet-stream", size: p.body.size || 0 });
+      else if (opts.inline) out.push({ id: p.body.attachmentId, name: p.filename || "", mime: p.mimeType || "application/octet-stream", size: p.body.size || 0, inline: true });
     }
     (p.parts || []).forEach(walk);
   };
   walk(payload);
   return out;
+}
+
+// A file's type by its name (swg-tasks cov1 G3) — what a draft says about a
+// file it carries; a name it does not know is application/octet-stream.
+const MIME_BY_EXT = {
+  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", heic: "image/heic",
+  md: "text/markdown", txt: "text/plain", csv: "text/csv", json: "application/json", html: "text/html", htm: "text/html", ics: "text/calendar", eml: "message/rfc822",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", zip: "application/zip",
+  m4a: "audio/mp4", webm: "audio/webm", mp3: "audio/mpeg", wav: "audio/wav", mp4: "video/mp4",
+};
+export function mimeOfName(name) {
+  const ext = (String(name == null ? "" : name).match(/\.([A-Za-z0-9]+)$/) || [])[1];
+  return (ext && MIME_BY_EXT[ext.toLowerCase()]) || "application/octet-stream";
 }
 
 // The inline parts of a message — a signature logo, a pasted picture: a
@@ -332,6 +366,35 @@ export function mailInlineCount(payload) {
   };
   walk(payload);
   return n;
+}
+// The inline parts themselves (swg-tasks cov1 G3), as a rebuilt draft needs
+// them: {id (the attachment id, when the bytes are not in the part), data
+// (the bytes as base64url, when they are), name, mime, cid}.
+export function mailInlineParts(payload) {
+  const out = [];
+  const walk = (p) => {
+    if (!p) return;
+    const hdr = (k) => ((p.headers || []).find((h) => h.name.toLowerCase() === k.toLowerCase()) || {}).value || "";
+    const file = !!p.filename || !!(p.body && p.body.attachmentId) || !/^(text|multipart)\//i.test(p.mimeType || "text/plain");
+    const cid = hdr("Content-ID");
+    if (file && (/^inline/i.test(hdr("Content-Disposition")) || !!cid) && p.body && (p.body.attachmentId || p.body.data)) {
+      out.push({ id: p.body.attachmentId || null, data: p.body.attachmentId ? null : p.body.data, name: p.filename || "", mime: p.mimeType || "application/octet-stream", cid: cid.replace(/^<|>$/g, "") });
+    }
+    (p.parts || []).forEach(walk);
+  };
+  walk(payload);
+  return out;
+}
+// The headers a rebuilt draft carries over beside the ones it writes itself
+// (swg-tasks cov1 G3): every header of the draft except those in `written`
+// (lower case), the MIME ones (the message is built anew) and the ones
+// Gmail stamps on every save (Message-ID, Date, Received and its like).
+const HEADER_NOT_KEPT_RE = /^(mime-version|content-[a-z-]+|message-id|date|received|x-received|return-path|delivered-to|x-gm-[a-z-]+|x-google-[a-z-]+)$/i;
+export function mailOtherHeaders(payload, written) {
+  const skip = new Set(written.map((k) => String(k).toLowerCase()));
+  return ((payload && payload.headers) || [])
+    .filter((h) => h && h.name && h.value && !skip.has(h.name.toLowerCase()) && !HEADER_NOT_KEPT_RE.test(h.name) && /^[\x21-\x39\x3b-\x7e]+$/.test(h.name))
+    .map((h) => [h.name, String(h.value).replace(/\r?\n[ \t]*/g, " ").replace(/[\r\n]+/g, " ")]);
 }
 const hasHtmlPart = (p) => !!p && (p.mimeType === "text/html" || (p.parts || []).some(hasHtmlPart));
 // internalDate (ms since the epoch, as a string): when Gmail last saved the draft
@@ -475,13 +538,21 @@ export function htmlQuoteBlock(html) {
 // tail is the run of "> " lines the text ends with, with its attribution
 // line ("On … wrote:", one or two lines, a blank line between allowed).
 // → { head, tail } — tail "" when the text ends in no quote.
+const FORWARD_LINE = "---------- Forwarded message ---------";
+const FORWARD_LINE_RE = /^-{5,} Forwarded message -{5,}$/;
 export function textQuoteTail(text) {
   const lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n");
   let end = lines.length;
   while (end > 0 && lines[end - 1].trim() === "") end--;
   let k = end;
   while (k > 0 && /^>/.test(lines[k - 1])) k--;
-  if (k === end) return { head: lines.slice(0, end).join("\n"), tail: "" };
+  if (k === end) {
+    // swg-tasks cov1 G3: a forward's block — from its "Forwarded message" line to the end
+    let f = -1;
+    for (let i = 0; i < end; i++) if (FORWARD_LINE_RE.test(lines[i])) { f = i; break; }
+    if (f >= 0) return { head: lines.slice(0, f).join("\n").replace(/\s+$/, ""), tail: lines.slice(f, end).join("\n") };
+    return { head: lines.slice(0, end).join("\n"), tail: "" };
+  }
   let a = k;
   while (a > 0 && k - a < 2 && lines[a - 1].trim() === "") a--;
   if (a > 0 && /wrote:\s*$/.test(lines[a - 1])) {
@@ -501,15 +572,23 @@ export function textQuoteTail(text) {
 // the writer's text and stays. → { text, html } for gmailRawMime (html
 // undefined when the draft holds no quote: the html is derived from the
 // text, as it always was).
-export function keepDraftQuote(payload, bodyText) {
+export function keepDraftQuote(payload, bodyText, ownHtml) {
   const block = htmlQuoteBlock(mailPartText(payload, "text/html"));
-  if (!block) return { text: bodyText, html: undefined };
+  if (!block) return { text: bodyText, html: ownHtml || undefined };
   const kept = textQuoteTail(mailPartText(payload, "text/plain")).tail;
   const mine = textQuoteTail(bodyText);
   const norm = (t) => t.split("\n").map((l) => l.replace(/\s+$/, "")).join("\n");
   const brings = !!mine.tail && !!kept && norm(kept).startsWith(norm(mine.tail));
   const written = brings ? mine.head : String(bodyText).replace(/\s+$/, "");
-  return { text: kept ? `${written}\n\n${kept}` : bodyText, html: `${htmlOfText(written)}\n${block}` };
+  return { text: kept ? `${written}\n\n${kept}` : bodyText, html: `${ownHtml || htmlOfText(written)}\n${block}` };
+}
+// A body given as html (swg-tasks cov1 G3): nothing active in it
+// (cleanQuotedHtml, no cut), and the text part derived from it when no text
+// came along. → { text, html } (html undefined when none was given).
+export function bodyOfHtml(bodyText, html) {
+  if (typeof html !== "string" || !html.trim()) return { text: bodyText, html: undefined };
+  const clean = cleanQuotedHtml(html, Infinity);
+  return { text: String(bodyText == null ? "" : bodyText).trim() ? bodyText : mailHtmlToText(clean), html: clean };
 }
 
 // ── REST adapter ───────────────────────────────────────────────────────────
@@ -544,6 +623,16 @@ export function createDraftOps(api) {
     for (const a of mailAttachments(m.payload)) {
       const got = await api(`messages/${enc(m.id)}/attachments/${enc(a.id)}`);
       files.push({ name: a.name, mime: a.mime, bytes: b64urlToBytes(got.data || "") });
+    }
+    return files;
+  }
+  // The same for its inline parts (swg-tasks cov1 G3) — what gmailRawMime
+  // takes as opts.inline.
+  async function inlineFiles(m) {
+    const files = [];
+    for (const p of mailInlineParts(m.payload)) {
+      const data = p.id ? (await api(`messages/${enc(m.id)}/attachments/${enc(p.id)}`)).data : p.data;
+      files.push({ name: p.name, mime: p.mime, cid: p.cid, bytes: b64urlToBytes(data || "") });
     }
     return files;
   }
@@ -609,20 +698,80 @@ export function createDraftOps(api) {
     for (const id of `${mailHeader(last, "References")} ${msgId}`.split(/\s+/)) if (id && !refs.includes(id)) refs.push(id);
     const from = lastSent ? mailHeader(lastSent, "From") : "";
     const quote = opts.quote === false ? null : await quoteOf(last);
+    // swg-tasks cov1 G3: opts.attachments ([{name, mime, bytes}]) ride in the
+    // same call; opts.html is the body as html (the text is derived from it
+    // when bodyText is empty)
+    const mine = bodyOfHtml(bodyText, opts.html);
+    bodyText = mine.text;
     const raw = gmailRawMime([
       ["From", from], ["To", to], ["Cc", cc], ["Bcc", opts.bcc || ""], ["Subject", subject],
       ["In-Reply-To", msgId], ["References", refs.join(" ")],
     ], quote ? `${String(bodyText).replace(/\s+$/, "")}\n\n${quote.text}` : bodyText,
-    quote ? { html: `${htmlOfText(bodyText)}\n${quote.html}` } : {});
+    { ...(quote ? { html: `${mine.html || htmlOfText(bodyText)}\n${quote.html}` } : mine.html ? { html: mine.html } : {}),
+      ...(Array.isArray(opts.attachments) && opts.attachments.length ? { attachments: opts.attachments } : {}) });
     // threadId is required or the draft is orphaned off-thread.
     const d = await api("drafts", { method: "POST", body: JSON.stringify({ message: { threadId, raw } }) });
     return { draftId: d.id, to, subject, ...(from ? { from } : {}), ...(cc ? { cc } : {}), ...(opts.bcc ? { bcc: opts.bcc } : {}), quoted: !!quote, ...(own ? { own_thread: true } : {}) };
   }
 
+  // opts.attachments, opts.html: as on reply (swg-tasks cov1 G3).
   async function compose(to, subject, bodyText, opts = {}) {
-    const raw = gmailRawMime([["To", to], ["Cc", opts.cc || ""], ["Bcc", opts.bcc || ""], ["Subject", subject]], bodyText);
+    const own = bodyOfHtml(bodyText, opts.html);
+    const raw = gmailRawMime([["To", to], ["Cc", opts.cc || ""], ["Bcc", opts.bcc || ""], ["Subject", subject]], own.text,
+      { ...(own.html ? { html: own.html } : {}), ...(Array.isArray(opts.attachments) && opts.attachments.length ? { attachments: opts.attachments } : {}) });
     const d = await api("drafts", { method: "POST", body: JSON.stringify({ message: { raw } }) });
     return { draftId: d.id, to, subject, ...(opts.cc ? { cc: opts.cc } : {}), ...(opts.bcc ? { bcc: opts.bcc } : {}) };
+  }
+
+  // Forward DRAFT (swg-tasks cov1 G3): src = {messageId} or {threadId} (the
+  // thread's last message that is no draft). The original stands below the
+  // body the way Gmail's own forward writes it — the "Forwarded message"
+  // lines (From, Date, Subject, To, Cc), then the message: its text in the
+  // text part, its own html (cleaned) in Gmail's gmail_quote wrapper in the
+  // html part — and its attachments and inline pictures are carried over.
+  // The draft stays on the original's thread, as Gmail's forward does, and
+  // From adopts the thread's send-as alias when the thread shows one.
+  // opts: cc, bcc, html, attachments (more files beside the original's).
+  async function forward(src, to, bodyText, opts = {}) {
+    let m, from = "";
+    if (src && src.messageId) {
+      m = await api(`messages/${enc(src.messageId)}?format=full`);
+      if ((m.labelIds || []).includes("SENT")) from = mailHeader(m, "From");
+    } else {
+      const t = await api(`threads/${enc(src && src.threadId)}?format=full`);
+      const real = (t.messages || []).filter((x) => !(x.labelIds || []).includes("DRAFT"));
+      m = real[real.length - 1];
+      const lastSent = [...real].reverse().find((x) => (x.labelIds || []).includes("SENT"));
+      if (lastSent) from = mailHeader(lastSent, "From");
+    }
+    if (!m || !m.id) throw new Error("empty thread");
+    const subj0 = mimeHeaderDecode(mailHeader(m, "Subject"));
+    const subject = /^(fwd?|wg):/i.test(subj0) ? subj0 : `Fwd: ${subj0}`;
+    const cc0 = mimeAddressDecode(mailHeader(m, "Cc"));
+    const head = [FORWARD_LINE, `From: ${mimeAddressDecode(mailHeader(m, "From"))}`, `Date: ${mailHeader(m, "Date")}`, `Subject: ${subj0}`,
+      `To: ${mimeAddressDecode(mailHeader(m, "To"))}`, ...(cc0 ? [`Cc: ${cc0}`] : [])];
+    const text = mailBodyText(m.payload).replace(/\s+$/, "");
+    const ownPart = mailPartText(m.payload, "text/html");
+    const inner = (ownPart.trim() && cleanQuotedHtml(ownPart).trim()) || htmlOfText(text);
+    const fwdText = `${head.join("\n")}\n\n${text}`;
+    const fwdHtml = '<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">' + head.map(escHtml).join("<br>") + "<br></div><br><br>" + inner + "</div>";
+    const own = bodyOfHtml(bodyText, opts.html);
+    const written = String(own.text == null ? "" : own.text).replace(/\s+$/, "");
+    const msgId = mailHeader(m, "Message-ID");
+    const refs = [];
+    for (const id of `${mailHeader(m, "References")} ${msgId}`.split(/\s+/)) if (id && !refs.includes(id)) refs.push(id);
+    const carried = await attachmentFiles(m);
+    const more = Array.isArray(opts.attachments) ? opts.attachments : [];
+    const files = [...carried.filter((k) => !more.some((f) => f.name === k.name)), ...more];
+    const inline = await inlineFiles(m);
+    const raw = gmailRawMime([
+      ["From", from], ["To", to], ["Cc", opts.cc || ""], ["Bcc", opts.bcc || ""], ["Subject", subject],
+      ["In-Reply-To", msgId], ["References", refs.join(" ")],
+    ], written ? `${written}\n\n${fwdText}` : fwdText,
+    { html: (written ? `${own.html || htmlOfText(written)}\n` : "") + fwdHtml, ...(files.length ? { attachments: files } : {}), ...(inline.length ? { inline } : {}) });
+    const d = await api("drafts", { method: "POST", body: JSON.stringify({ message: { ...(m.threadId ? { threadId: m.threadId } : {}), raw } }) });
+    return { draftId: d.id, to, subject, ...(from ? { from } : {}), ...(opts.cc ? { cc: opts.cc } : {}), ...(opts.bcc ? { bcc: opts.bcc } : {}),
+      forwarded: m.id, threadId: m.threadId || null, attachments: files.map((f) => f.name), inline_count: inline.length };
   }
 
   // Bare ids from the list call, hydrated (capped) with the draft's headers
@@ -678,10 +827,16 @@ export function createDraftOps(api) {
   // detaches the draft from its conversation.
   // swg-tasks rev10 B3: a quote the draft holds stays (keepDraftQuote) — the
   // new text replaces what was written above it, not the quoted message.
+  // swg-tasks cov1 G3: the inline parts stay too (inlineFiles), and so does
+  // every header the update does not write itself (mailOtherHeaders); opts.html
+  // is the new body as html.
+  const WRITTEN = ["From", "To", "Cc", "Bcc", "Reply-To", "Subject", "In-Reply-To", "References"];
   async function update(draftId, bodyText, to, subject, opts = {}) {
     const cur = await api(`drafts/${enc(draftId)}?format=full`);
     const m = cur.message || {};
-    const kept = keepDraftQuote(m.payload, bodyText);
+    const own = bodyOfHtml(bodyText, opts.html);
+    const kept = keepDraftQuote(m.payload, own.text, own.html);
+    const inline = await inlineFiles(m);
     const raw = gmailRawMime([
       ["From", mailHeader(m, "From")],
       ["To", to || mailHeader(m, "To")],
@@ -691,7 +846,8 @@ export function createDraftOps(api) {
       ["Subject", subject || mailHeader(m, "Subject")],
       ["In-Reply-To", mailHeader(m, "In-Reply-To")],
       ["References", mailHeader(m, "References")],
-    ], kept.text, { attachments: await attachmentFiles(m), ...(kept.html ? { html: kept.html } : {}) });
+      ...mailOtherHeaders(m.payload, WRITTEN),
+    ], kept.text, { attachments: await attachmentFiles(m), ...(inline.length ? { inline } : {}), ...(kept.html ? { html: kept.html } : {}) });
     const d = await api(`drafts/${enc(draftId)}`, {
       method: "PUT",
       body: JSON.stringify({ message: { ...(m.threadId ? { threadId: m.threadId } : {}), raw } }),
@@ -699,9 +855,31 @@ export function createDraftOps(api) {
     return { draftId: d.id || draftId, threadId: (d.message || {}).threadId || m.threadId || null };
   }
 
+  // Files onto a draft (swg-tasks cov1 G3; the worker's attach lived in the
+  // worker before): the draft is rebuilt with its headers, its thread, its
+  // text and its html part as they are, its inline parts and the files it
+  // already carries; a file whose name it already carries is replaced.
+  // files = [{name, mime, bytes}].
+  async function attach(draftId, files) {
+    const cur = await api(`drafts/${enc(draftId)}?format=full`);
+    const m = cur.message || {};
+    const html = mailPartText(m.payload, "text/html");
+    const kept = await attachmentFiles(m);
+    const inline = await inlineFiles(m);
+    const raw = gmailRawMime([
+      ...WRITTEN.map((k) => [k, mailHeader(m, k)]),
+      ...mailOtherHeaders(m.payload, WRITTEN),
+    ], mailBodyText(m.payload), { attachments: [...kept.filter((k) => !files.some((f) => f.name === k.name)), ...files], ...(inline.length ? { inline } : {}), ...(html ? { html } : {}) });
+    const d = await api(`drafts/${enc(draftId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ id: draftId, message: { ...(m.threadId ? { threadId: m.threadId } : {}), raw } }),
+    });
+    return { draftId: d.id || draftId, threadId: (d.message || {}).threadId || m.threadId || null, attached: files.map((f) => f.name) };
+  }
+
   async function remove(draftId) {
     await api(`drafts/${enc(draftId)}`, { method: "DELETE" });
   }
 
-  return { reply, compose, list, get, update, delete: remove, attachmentFiles };
+  return { reply, compose, forward, list, get, update, attach, delete: remove, attachmentFiles, inlineFiles };
 }

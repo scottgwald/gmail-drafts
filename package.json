@@ -1,7 +1,7 @@
 {
   "name": "gmail-drafts",
-  "version": "1.0.0",
-  "description": "Gmail draft lifecycle (reply/compose/list/get/update/delete) over plain REST; runtime-neutral, draft-only by construction",
+  "version": "1.1.0",
+  "description": "Gmail draft lifecycle (reply/compose/forward/list/get/update/attach/delete) over plain REST; runtime-neutral, draft-only by construction",
   "type": "module",
   "main": "gmail-drafts.js",
   "types": "gmail-drafts.d.ts",

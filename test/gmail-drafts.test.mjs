@@ -3,7 +3,7 @@
 // `node test/gmail-drafts.test.mjs` and `bun test/gmail-drafts.test.mjs`.
 import assert from "node:assert";
 import { createDraftOps, gmailRestApi, gmailRawMime, mailBodyText, quotedPrintable, htmlOfText, flowedText, mailAttachments, mailInlineCount, mimeHeaderEncode, mimeHeaderDecode, mimeAddressEncode, mimeAddressDecode,
-  cleanQuotedHtml, gmailQuoteHtml, htmlQuoteBlock, textQuoteTail, keepDraftQuote, QUOTE_HTML_MAX } from "../gmail-drafts.js";
+  cleanQuotedHtml, gmailQuoteHtml, htmlQuoteBlock, textQuoteTail, keepDraftQuote, QUOTE_HTML_MAX, mimeOfName, mailInlineParts, mailOtherHeaders, bodyOfHtml } from "../gmail-drafts.js";
 
 const b64url = (s) => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
 const b64u = (s) => Buffer.from(s).toString("base64url");
@@ -67,6 +67,39 @@ const api = async (path, opts = {}) => {
     } } };
   }
   if (path === "messages/mX/attachments/attK") return { size: 7, data: b64u("PDFDATA") };
+  if (path === "messages/mX/attachments/attL") return { size: 3, data: b64u("PNG") };
+  // swg-tasks cov1 G3: a message to forward (text, html with a picture by cid, the picture, a file), its thread, and a draft with a header of its own
+  if (path === "messages/mF?format=full" || path === "threads/thF?format=full") {
+    const mF = { id: "mF", threadId: "thF", labelIds: ["INBOX"], payload: { mimeType: "multipart/mixed",
+      headers: hdrs({ From: "=?UTF-8?B?" + Buffer.from("Zoë Example").toString("base64") + "?= <zoe@example.com>", To: "Pat Example <pat@example.com>", Cc: "Third <third@example.com>",
+        Subject: "Hello", Date: "Mon, 28 Dec 2026 10:00:00 +0100", "Message-ID": "<mF@example.com>", References: "<m0@example.com>" }),
+      parts: [{ mimeType: "multipart/related", parts: [
+        { mimeType: "multipart/alternative", parts: [{ mimeType: "text/plain", body: { data: b64u("The original text\nsecond line\n") } },
+          { mimeType: "text/html", body: { data: b64u('<div>The <b>original</b> text<br>second line <img src="cid:logoF"><script>x()</script></div>') } }] },
+        { mimeType: "image/png", filename: "logo.png", headers: hdrs({ "Content-ID": "<logoF>", "Content-Disposition": 'inline; filename="logo.png"' }), body: { attachmentId: "attFL", size: 3 } }] },
+      { mimeType: "application/pdf", filename: "terms.pdf", body: { attachmentId: "attFP", size: 5 } }] } };
+    if (path.startsWith("messages/")) return mF;
+    return { id: "thF", messages: [mF,
+      { id: "mS", threadId: "thF", labelIds: ["SENT"], payload: { mimeType: "text/plain", body: { data: b64u("My answer") },
+        headers: hdrs({ From: "Pat Alias <alias@example.com>", To: "Zoe <zoe@example.com>", Subject: "Re: Hello", Date: "Tue, 29 Dec 2026 09:00:00 +0100", "Message-ID": "<mS@example.com>", References: "<m0@example.com> <mF@example.com>" }) } },
+      { id: "mD", threadId: "thF", labelIds: ["DRAFT"], payload: { mimeType: "text/plain", body: { data: b64u("a draft on the thread") }, headers: hdrs({ Subject: "Re: Hello" }) } }] };
+  }
+  if (path === "messages/mF/attachments/attFL") return { size: 3, data: b64u("PNG") };
+  if (path === "messages/mF/attachments/attFP") return { size: 5, data: b64u("TERMS") };
+  if (path === "drafts/drH?format=full") {
+    return { id: "drH", message: { id: "mH", threadId: "thH", labelIds: ["DRAFT"], payload: { mimeType: "multipart/mixed",
+      headers: hdrs({ "MIME-Version": "1.0", Date: "Tue, 29 Dec 2026 09:00:00 +0100", "Message-ID": "<drH@mail.gmail.com>", From: "Pat Example <pat@example.com>", To: "Zoe <zoe@example.com>",
+        Subject: "With a logo", "X-Marker": "kept\r\n folded value", "List-Unsubscribe": "<mailto:off@example.com>", "Content-Type": "multipart/mixed; boundary=x", Received: "by a host" }),
+      parts: [{ mimeType: "multipart/related", parts: [
+        { mimeType: "multipart/alternative", parts: [{ mimeType: "text/plain", body: { data: b64u("draft text\n\n-- \nPat") } },
+          { mimeType: "text/html", body: { data: b64u('<div>draft <i>text</i></div><div><img src="cid:sig1"> Pat <img src="cid:sig2"></div>') } }] },
+        { mimeType: "image/png", filename: "sig.png", headers: hdrs({ "Content-ID": "<sig1>" }), body: { attachmentId: "attHS", size: 3 } },
+        { mimeType: "image/gif", filename: "", headers: hdrs({ "Content-ID": "<sig2>", "Content-Disposition": "inline" }), body: { data: b64u("GIF"), size: 3 } }] },
+      { mimeType: "application/pdf", filename: "keep.pdf", body: { attachmentId: "attHK", size: 4 } }] } } };
+  }
+  if (path === "messages/mH/attachments/attHS") return { size: 3, data: b64u("SIG") };
+  if (path === "messages/mH/attachments/attHK") return { size: 4, data: b64u("KEEP") };
+  if (path === "drafts/drH" && method === "PUT") return { id: "drH", message: { threadId: body.message.threadId } };
   if (path === "drafts/drX" && method === "PUT") return { id: "drX", message: { threadId: body.message.threadId } };
   if (path === "drafts/drX" && method === "DELETE") return {};
   throw new Error("unexpected call " + method + " " + path);
@@ -341,7 +374,9 @@ const ops = createDraftOps(api);
   assert(mime.includes("To: Counter Party <cp@x.de>\r\nCc: Third <t@x.de>\r\nBcc: Me <me@x.de>\r\nReply-To: replies@x.de\r\n"), "Cc, Bcc, Reply-To kept: " + mime.slice(0, 300));
   assert(mime.includes("In-Reply-To: <mid9@x>\r\n"));
   assert(/multipart\/mixed; boundary="mixed-/.test(mime) && mime.includes('filename="keep.pdf"') && mime.includes(Buffer.from("PDFDATA").toString("base64")), "the attachment rides along, inside the mixed part: " + mime.slice(0, 400));
-  assert(!mime.includes("logo.png"), "the inline logo was never an attachment");
+  // (swg-tasks cov1 G3: the inline logo stays on the draft, as an inline part - it was dropped before)
+  assert(!/Content-Disposition: attachment; filename="logo\.png"/.test(mime) && /multipart\/related; boundary="rel-/.test(mime)
+    && mime.includes('Content-Disposition: inline; filename="logo.png"\r\nContent-ID: <logo>\r\n'), "the inline logo is no attachment, and it rides along inline");
   assert.equal(partsOf(mime).text, "new text");
   assert(calls.some((c) => c.path === "messages/mX/attachments/attK"), "the attachment's bytes were fetched again");
   await ops.update("drX", "t2", "other@x.de", "New subject", { cc: "" });
@@ -416,6 +451,89 @@ const ops = createDraftOps(api);
 }
 
 // The hard boundary.
+// swg-tasks cov1 G3: files and an html body in the same call, forward, what update and attach keep
+{
+  const lastRaw = (m) => b64url(calls.filter((c) => c.method === m).pop().body.message.raw);
+  const file = (name, text, mime) => ({ name, mime: mime || mimeOfName(name), bytes: new TextEncoder().encode(text) });
+  const b64 = (t) => Buffer.from(t).toString("base64");
+  // the type table
+  assert.deepEqual(["a.docx", "a.xlsx", "a.pptx", "a.zip", "a.eml", "a.ics", "a.heic", "a.mp3", "a.mp4", "a.wav", "a.html", "A.PDF", "a.unknown", "noext"].map(mimeOfName),
+    ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/zip", "message/rfc822", "text/calendar", "image/heic", "audio/mpeg", "video/mp4", "audio/wav", "text/html", "application/pdf", "application/octet-stream", "application/octet-stream"]);
+  // an inline part: related around the alternative, inside the mixed part when there are files
+  const rel = b64url(gmailRawMime([["To", "a@x"]], "body", { html: '<p>body <img src="cid:pic1"></p>', inline: [{ name: "pic.png", mime: "image/png", cid: "<pic1>", bytes: new TextEncoder().encode("PNG") }], attachments: [file("f.txt", "hi")] }));
+  assert(/^To: a@x\r\nMIME-Version: 1\.0\r\nContent-Type: multipart\/mixed; boundary="mixed-[a-z0-9]+"\r\n\r\n--mixed-[a-z0-9]+\r\nContent-Type: multipart\/related; boundary="rel-[a-z0-9]+"\r\n\r\n--rel-[a-z0-9]+\r\nContent-Type: multipart\/alternative/.test(rel), rel.slice(0, 300));
+  assert(rel.includes('Content-Type: image/png; name="pic.png"\r\nContent-Disposition: inline; filename="pic.png"\r\nContent-ID: <pic1>\r\nX-Attachment-Id: pic1\r\nContent-Transfer-Encoding: base64\r\n\r\n' + b64("PNG") + "\r\n--rel-"), rel);
+  assert(/--rel-[a-z0-9]+--\r\n--mixed-[a-z0-9]+\r\nContent-Type: text\/plain; name="f\.txt"/.test(rel), "the file follows the related part");
+  const relOnly = b64url(gmailRawMime([["To", "a@x"]], "body", { inline: [{ name: "pic.png", mime: "image/png", cid: "pic1", bytes: new Uint8Array(1) }] }));
+  assert(/^To: a@x\r\nMIME-Version: 1\.0\r\nContent-Type: multipart\/related/.test(relOnly) && !/multipart\/mixed/.test(relOnly), "no files: the related part is the message");
+  // the readers
+  const pl = { parts: [{ mimeType: "application/pdf", filename: "a.pdf", body: { attachmentId: "1", size: 2 } }, { mimeType: "image/png", filename: "l.png", headers: hdrs({ "Content-ID": "<l>" }), body: { attachmentId: "2", size: 3 } },
+    { mimeType: "image/gif", filename: "", headers: hdrs({ "Content-Disposition": "inline" }), body: { data: b64u("GIF") } }] };
+  assert.deepEqual(mailAttachments(pl, { inline: true }), [{ id: "1", name: "a.pdf", mime: "application/pdf", size: 2 }, { id: "2", name: "l.png", mime: "image/png", size: 3, inline: true }], "inline parts are listed on request, marked");
+  assert.deepEqual(mailInlineParts(pl), [{ id: "2", data: null, name: "l.png", mime: "image/png", cid: "l" }, { id: null, data: b64u("GIF"), name: "", mime: "image/gif", cid: "" }]);
+  assert.deepEqual(mailOtherHeaders({ headers: hdrs({ From: "a@x", "X-A": "1", Date: "d", "Message-ID": "<i>", "Content-Type": "t", Received: "r", "X-Gm-Message-State": "s", "Bad Name": "x", "X-B": "two\r\n lines" }) }, ["From"]), [["X-A", "1"], ["X-B", "two lines"]]);
+  assert.deepEqual(bodyOfHtml("", '<p onclick="x()">Hi <b>there</b></p><script>bad()</script>'), { text: "Hi there", html: "<p>Hi <b>there</b></p>" });
+  assert.deepEqual(bodyOfHtml("as text", "  "), { text: "as text", html: undefined });
+  // reply with files and an html body, in one call
+  let r = await ops.reply("th3", "", { html: "<p>Hello <b>again</b></p><script>bad()</script>", attachments: [file("plan.docx", "DOCX")] });
+  let mime = lastRaw("POST");
+  assert.equal(r.draftId, "drX");
+  assert(/multipart\/mixed; boundary="mixed-/.test(mime) && mime.includes('Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document; name="plan.docx"\r\nContent-Disposition: attachment; filename="plan.docx"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + b64("DOCX")), "the file is on the draft: " + mime.slice(0, 300));
+  let parts = partsOf(mime);
+  assert(parts.html.startsWith("<p>Hello <b>again</b></p>\n" + QUOTE_OPEN) && !/script/.test(parts.html), "the html body as given, nothing active, then the quote: " + parts.html.slice(0, 120));
+  assert(parts.text.startsWith("Hello again\n\nOn Tue, 3 Nov 2026"), "the text part is derived from the html: " + parts.text.slice(0, 60));
+  // compose with files and an html body
+  r = await ops.compose("new@x.de", "Subject", "the text I wrote", { html: "<h1>Title</h1><p>the html I wrote</p>", attachments: [file("a.zip", "ZIP"), file("b.ics", "ICS")] });
+  mime = lastRaw("POST");
+  parts = partsOf(mime);
+  assert.deepEqual([parts.text, parts.html], ["the text I wrote", "<h1>Title</h1><p>the html I wrote</p>"]);
+  assert(mime.includes('Content-Type: application/zip; name="a.zip"') && mime.includes('Content-Type: text/calendar; name="b.ics"'), "both files, typed by the table");
+  // forward by message id: Gmail's forwarded block, the original's file and inline picture, on its thread
+  r = await ops.forward({ messageId: "mF" }, "New Person <new@example.com>", "FYI, see below.", { cc: "c@example.com", attachments: [file("extra.txt", "EXTRA")] });
+  assert.deepEqual(r, { draftId: "drX", to: "New Person <new@example.com>", subject: "Fwd: Hello", cc: "c@example.com", forwarded: "mF", threadId: "thF", attachments: ["terms.pdf", "extra.txt"], inline_count: 1 });
+  let post = calls.filter((c) => c.path === "drafts" && c.method === "POST").pop();
+  assert.equal(post.body.message.threadId, "thF", "the draft stays on the original's thread");
+  mime = b64url(post.body.message.raw);
+  assert(mime.startsWith("To: New Person <new@example.com>\r\nCc: c@example.com\r\nSubject: Fwd: Hello\r\nIn-Reply-To: <mF@example.com>\r\nReferences: <m0@example.com> <mF@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed"), "no From for a message that was not sent from here: " + mime.slice(0, 260));
+  parts = partsOf(mime);
+  const FWD_HEAD = ["---------- Forwarded message ---------", "From: Zoë Example <zoe@example.com>", "Date: Mon, 28 Dec 2026 10:00:00 +0100", "Subject: Hello", "To: Pat Example <pat@example.com>", "Cc: Third <third@example.com>"];
+  assert.equal(parts.text, "FYI, see below.\n\n" + FWD_HEAD.join("\n") + "\n\nThe original text\nsecond line", JSON.stringify(parts.text));
+  const FWD_HTML = QUOTE_OPEN + FWD_HEAD.map((l) => l.replace(/</g, "&lt;").replace(/>/g, "&gt;")).join("<br>") + '<br></div><br><br><div>The <b>original</b> text<br>second line <img src="cid:logoF"></div></div>';
+  assert.equal(parts.html, "<p>FYI, see below.</p>\n" + FWD_HTML, parts.html);
+  assert(mime.includes('filename="terms.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + b64("TERMS")) && mime.includes('filename="extra.txt"') && mime.includes("Content-ID: <logoF>\r\n") && mime.includes(b64("PNG")), "the original's file, the added one and the inline picture");
+  // forward by thread: its last message that is no draft; From is the alias the thread shows; no body: the block alone
+  r = await ops.forward({ threadId: "thF" }, "new@example.com", "");
+  assert.deepEqual([r.forwarded, r.from, r.subject, r.attachments, r.inline_count], ["mS", "Pat Alias <alias@example.com>", "Fwd: Re: Hello", [], 0]);
+  mime = lastRaw("POST");
+  parts = partsOf(mime);
+  assert(mime.startsWith("From: Pat Alias <alias@example.com>\r\nTo: new@example.com\r\nSubject: Fwd: Re: Hello\r\nIn-Reply-To: <mS@example.com>\r\n") && /Content-Type: multipart\/alternative/.test(mime.split("\r\n")[7] || mime), mime.slice(0, 300));
+  assert(parts.text.startsWith("---------- Forwarded message ---------\nFrom: Pat Alias <alias@example.com>\n") && parts.text.endsWith("\n\nMy answer") && parts.html.startsWith(QUOTE_OPEN + "---------- Forwarded message ---------<br>"), parts.text);
+  // a later update of a forward draft keeps the forwarded block in both parts
+  assert.deepEqual(textQuoteTail("my words\n\n" + FWD_HEAD.join("\n") + "\n\nThe original text"), { head: "my words", tail: FWD_HEAD.join("\n") + "\n\nThe original text" });
+  const fwdPayload = { mimeType: "multipart/alternative", parts: [{ mimeType: "text/plain", body: { data: b64u("FYI\n\n" + FWD_HEAD.join("\n") + "\n\nThe original text") } }, { mimeType: "text/html", body: { data: b64u("<p>FYI</p>\n" + FWD_HTML) } }] };
+  assert.deepEqual(keepDraftQuote(fwdPayload, "changed my mind"), { text: "changed my mind\n\n" + FWD_HEAD.join("\n") + "\n\nThe original text", html: "<p>changed my mind</p>\n" + FWD_HTML });
+  // update keeps the inline parts and every header it did not write (not the MIME ones, not the ones Gmail stamps)
+  await ops.update("drH", "new text");
+  mime = lastRaw("PUT");
+  assert(mime.startsWith("From: Pat Example <pat@example.com>\r\nTo: Zoe <zoe@example.com>\r\nSubject: With a logo\r\nX-Marker: kept folded value\r\nList-Unsubscribe: <mailto:off@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"mixed-"), mime.slice(0, 300));
+  assert(!/^(Date|Message-ID|Received):/mi.test(mime) && (mime.match(/^MIME-Version:/gm) || []).length === 1, "Gmail's own stamps and the old MIME headers are not carried");
+  assert(mime.includes('Content-Disposition: inline; filename="sig.png"\r\nContent-ID: <sig1>\r\n') && mime.includes(b64("SIG")) && mime.includes("Content-ID: <sig2>\r\n") && mime.includes(b64("GIF")), "both inline parts ride along (one by its attachment id, one by its own bytes)");
+  assert(mime.includes('filename="keep.pdf"') && partsOf(mime).text === "new text");
+  await ops.update("drH", "", undefined, undefined, { html: "<p>the <u>new</u> html</p>" });
+  parts = partsOf(lastRaw("PUT"));
+  assert.deepEqual([parts.text, parts.html], ["the new html", "<p>the <u>new</u> html</p>"]);
+  // attach: the draft's text and html as they are, its inline parts, its files, its headers; a file of the same name is replaced
+  r = await ops.attach("drH", [file("keep.pdf", "NEWER"), file("more.xlsx", "XLSX")]);
+  assert.deepEqual(r, { draftId: "drH", threadId: "thH", attached: ["keep.pdf", "more.xlsx"] });
+  const put = calls.filter((c) => c.method === "PUT").pop();
+  assert.equal(put.body.message.threadId, "thH");
+  mime = b64url(put.body.message.raw);
+  parts = partsOf(mime);
+  assert.deepEqual([parts.text, parts.html], ["draft text\n\n--\nPat", '<div>draft <i>text</i></div><div><img src="cid:sig1"> Pat <img src="cid:sig2"></div>'], "the body is not rewritten");
+  assert(mime.includes("Content-ID: <sig1>\r\n") && mime.includes("X-Marker: kept folded value\r\n") && mime.includes(b64("NEWER")) && !mime.includes(b64("KEEP")) && (mime.match(/filename="keep\.pdf"/g) || []).length === 1 && mime.includes('filename="more.xlsx"'), "inline parts, headers, the new files; the old keep.pdf replaced");
+  console.log("cov1 G3: files and html in one call, forward, update and attach keep inline parts and headers, the type table: pass");
+}
 assert(!calls.some((c) => c.path.includes("send")), "nothing ever sends");
 console.log("no send path: pass");
 
