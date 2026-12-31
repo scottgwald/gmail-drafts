@@ -614,7 +614,14 @@ export function gmailRestApi(getToken, { fetch: fetchImpl = globalThis.fetch, ba
 // `api(path, opts)` — an authenticated Gmail REST call for ONE account, path
 // relative to users/me/, returning parsed JSON ({} for an empty body).
 export function createDraftOps(api) {
-  const enc = encodeURIComponent;
+  // An id as one segment of a path (swg-tasks cov1 G-fix 6): "." and ".." are
+  // no ids - a path with such a segment would be another address - and
+  // neither is an empty one.
+  const enc = (id) => {
+    const v = String(id == null ? "" : id);
+    if (!v || v === "." || v === "..") throw new Error(`gmail-drafts: ${JSON.stringify(v)} is not an id`);
+    return encodeURIComponent(v);
+  };
 
   // The bytes of a message's attachments, as files for gmailRawMime — what
   // an update or an attach keeps on the rebuilt draft (D4 d).

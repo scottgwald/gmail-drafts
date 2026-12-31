@@ -62,6 +62,8 @@ and `btoa`/`atob` are used.
   (`opts.html`); it goes through `cleanQuotedHtml`, and the text part is
   derived from it when no text is given.
 - **delete** tolerates the 204 empty body.
+- An id fills one segment of a path: `.`, `..` and an empty id are refused
+  before any call.
 - **Draft-only by construction.** No function builds a URL containing
   `send`; the test asserts it across the whole lifecycle. Do not add one.
 

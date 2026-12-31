@@ -534,6 +534,16 @@ const ops = createDraftOps(api);
   assert(mime.includes("Content-ID: <sig1>\r\n") && mime.includes("X-Marker: kept folded value\r\n") && mime.includes(b64("NEWER")) && !mime.includes(b64("KEEP")) && (mime.match(/filename="keep\.pdf"/g) || []).length === 1 && mime.includes('filename="more.xlsx"'), "inline parts, headers, the new files; the old keep.pdf replaced");
   console.log("cov1 G3: files and html in one call, forward, update and attach keep inline parts and headers, the type table: pass");
 }
+// swg-tasks cov1 G-fix 6: "." and ".." are no ids - no call is made with one
+{
+  const before = calls.length;
+  for (const run of [() => ops.delete(".."), () => ops.delete("."), () => ops.get(".."), () => ops.update("..", "x"), () => ops.attach("..", []), () => ops.reply("..", "x"),
+    () => ops.forward({ messageId: ".." }, "a@x.de", ""), () => ops.forward({ threadId: "." }, "a@x.de", ""), () => ops.delete("")]) {
+    await assert.rejects(run, /gmail-drafts: ".*" is not an id/);
+  }
+  assert.equal(calls.length, before, "nothing was asked of Gmail");
+  console.log("ids: a dot segment is no id: pass");
+}
 assert(!calls.some((c) => c.path.includes("send")), "nothing ever sends");
 console.log("no send path: pass");
 
